@@ -12,15 +12,39 @@ import urllib.request
 from datetime import date, timedelta
 from pathlib import Path
 
-API_ALL = "https://genshin.jmp.blue/characters/all?lang=en"
+API_ALL = "https://gi.yatta.moe/api/v2/en/avatar"
 OVERRIDES = Path("data/overrides.json")
 OUT = Path("docs/genshin-birthdays.ics")
 
-ANCHOR_YEAR = 2020        # високосный — чтобы 29 февраля не сломалось
-MIN_EXPECTED = 80         # предохранитель: меньше — считаем выгрузку битой
-DTSTAMP = "20200101T000000Z"   # константа, см. раздел «подводные камни»
+ANCHOR_YEAR = 2020  # високосный — чтобы 29 февраля не сломалось
+MIN_EXPECTED = 80   # предохранитель: меньше — считаем выгрузку битой
+DTSTAMP = "20200101T000000Z"
 UA = "genshin-birthday-ics/1.0 (github actions bot)"
 BDAY_RE = re.compile(r"^\d{4}-(\d{2})-(\d{2})$")
+
+ELEMENT_MAP = {
+    "Fire": "Pyro",
+    "Water": "Hydro",
+    "Wind": "Anemo",
+    "Electric": "Electro",
+    "Grass": "Dendro",
+    "Ice": "Cryo",
+    "Rock": "Geo",
+}
+
+REGION_MAP = {
+    "MONDSTADT": "Mondstadt",
+    "LIYUE": "Liyue",
+    "INAZUMA": "Inazuma",
+    "SUMERU": "Sumeru",
+    "FONTAINE": "Fontaine",
+    "NATLAN": "Natlan",
+    "NODKRAI": "Nod-Krai",
+    "NODKRAI_ZIBAI": "Nod-Krai",
+    "SNEZHNAYA": "Snezhnaya",
+    "SNEZHNAYA_STAR": "Snezhnaya",
+    "FATUI": "Snezhnaya",
+}
 
 
 def fetch_json(url: str):
@@ -32,7 +56,20 @@ def fetch_json(url: str):
 
 
 def normalize(raw) -> list[dict]:
-    """API может отдать dict {id: obj} или list[obj]. Приводим к списку."""
+    """Приводим ответ gi.yatta.moe (data.items) или плоский dict/list к списку."""
+    if isinstance(raw, dict) and isinstance(raw.get("data"), dict):
+        items = raw["data"].get("items", {})
+        if isinstance(items, dict):
+            out = []
+            for ch in items.values():
+                if isinstance(ch, dict):
+                    item = dict(ch)
+                    # Не берём числовой id из yatta.moe, чтобы UID остался в виде slug имени
+                    item.pop("id", None)
+                    item.setdefault("vision", ELEMENT_MAP.get(item.get("element", "")))
+                    item.setdefault("nation", REGION_MAP.get(item.get("region", "")))
+                    out.append(item)
+            return out
     if isinstance(raw, dict):
         out = []
         for key, value in raw.items():
@@ -50,6 +87,20 @@ def make_id(ch: dict) -> str:
         return str(ch["id"])
     name = str(ch.get("name", "unknown")).lower()
     return re.sub(r"[^a-z0-9]+", "-", name).strip("-")
+
+
+def parse_birthday(bday) -> tuple[int, int] | None:
+    """Поддержка [month, day] из gi.yatta.moe и 'YYYY-MM-DD' из overrides.json."""
+    if isinstance(bday, list) and len(bday) == 2:
+        month, day = int(bday[0]), int(bday[1])
+        if month > 0 and day > 0:
+            return month, day
+        return None
+    if isinstance(bday, str):
+        m = BDAY_RE.match(bday)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None
 
 
 def esc(text: str) -> str:
@@ -71,9 +122,9 @@ def fold(line: str) -> str:
     while start < len(data):
         end = min(start + limit, len(data))
         while end < len(data) and (data[end] & 0xC0) == 0x80:
-            end -= 1          # не рвём многобайтовый символ
+            end -= 1
         chunks.append(data[start:end])
-        start, limit = end, 74   # у продолжений первый октет — пробел
+        start, limit = end, 74
     return "\r\n ".join(c.decode("utf-8") for c in chunks)
 
 
@@ -105,15 +156,14 @@ def build(people: dict[str, dict]) -> str:
     count = 0
     for cid in sorted(people):
         ch = people[cid]
-        bday = str(ch.get("birthday") or "")
-        m = BDAY_RE.match(bday)
-        if not m:                      # у Путешественника ДР нет — пропускаем
+        parsed = parse_birthday(ch.get("birthday"))
+        if not parsed:  # у Путешественника / Manekin ДР [0, 0] — пропускаем
             continue
-        month, day = int(m.group(1)), int(m.group(2))
+        month, day = parsed
         try:
             start = date(ANCHOR_YEAR, month, day)
         except ValueError:
-            print(f"::warning::битая дата у {cid}: {bday}", file=sys.stderr)
+            print(f"::warning::битая дата у {cid}: {ch.get('birthday')}", file=sys.stderr)
             continue
         end = start + timedelta(days=1)
 
